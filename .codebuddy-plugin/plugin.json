@@ -1,0 +1,11 @@
+{
+  "name": "wenyi",
+  "description": "Search academic literature, verify references and sync Wenyi datasets.",
+  "version": "1.0.0",
+  "author": {
+    "name": "ShijieData"
+  },
+  "license": "Apache-2.0",
+  "repository": "https://github.com/ShijieData/wenyi-skills",
+  "homepage": "https://www.fintextai.com/literature"
+}

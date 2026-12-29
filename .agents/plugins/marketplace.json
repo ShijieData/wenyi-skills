@@ -1,0 +1,20 @@
+{
+  "name": "shijiedata",
+  "interface": {
+    "displayName": "ShijieData"
+  },
+  "plugins": [
+    {
+      "name": "wenyi",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
