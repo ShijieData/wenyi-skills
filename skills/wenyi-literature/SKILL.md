@@ -15,7 +15,7 @@ Run from this skill directory. Use Python 3 with no package installation.
 
 1. Check `python3 scripts/wenyi_lit.py whoami`. If signed out, run `python3 scripts/wenyi_lit.py login`. The user approves access in their browser. The loopback PKCE callback listens on 127.0.0.1 for up to 180 seconds.
 2. In a sandbox, SSH session or terminal without a browser, run `python3 scripts/wenyi_lit.py login --device`. Keep the command running. Immediately show the user the printed Wenyi URL and short code. 等用户在官网输入短码并确认，脚本会自动轮询。设备码过期后重新发起，拒绝授权后停止。
-3. The two Wenyi skills share a 30-day authorization. On expiry, revocation or invalid authorization, sign in again and repeat the request once. Never read the session file, ask for a token or downgrade to guest access. Run `python3 scripts/wenyi_lit.py logout` to revoke the shared session.
+3. Both Wenyi skills share one session. If the session expires, is revoked or becomes invalid, sign in again and repeat the request once. Never read the session file, ask for a token or downgrade to guest access. Run `python3 scripts/wenyi_lit.py logout` to sign out.
 
 ## Commands
 

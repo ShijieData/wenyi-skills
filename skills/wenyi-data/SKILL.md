@@ -15,7 +15,7 @@ Run from this skill directory with the Python standard library.
 
 1. Run `python3 scripts/wenyi_data.py whoami`. If needed, run `python3 scripts/wenyi_data.py login` and let the user approve the browser prompt. The PKCE callback uses a temporary loopback port.
 2. In a sandbox or headless session, use `python3 scripts/wenyi_data.py login --device`. Keep polling and immediately relay the printed verification URL and short code. 请用户在文易官网确认授权，拒绝后停止，短码过期可重新发起。
-3. Both Wenyi skills share a 30-day session. If it expires, is revoked or becomes invalid, log in again and retry once. Never open the credential file, request tokens in chat or switch to guest access. Run `python3 scripts/wenyi_data.py logout` to revoke access for both skills.
+3. Both Wenyi skills share one session. If it expires, is revoked or becomes invalid, log in again and retry once. Never open the credential file, request tokens in chat or switch to guest access. Run `python3 scripts/wenyi_data.py logout` to sign out.
 
 ## Commands
 
