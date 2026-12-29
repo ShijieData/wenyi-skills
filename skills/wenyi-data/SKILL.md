@@ -9,7 +9,7 @@ metadata:
 allowed-tools: Bash(python3 scripts/wenyi_data.py *)
 ---
 
-# 文易数据库 · Wenyi datasets
+# 文易数据库 · FintextAI Datasets
 
 Run from this skill directory with the Python standard library.
 

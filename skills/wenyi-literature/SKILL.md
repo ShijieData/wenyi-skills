@@ -9,7 +9,7 @@ metadata:
 allowed-tools: Bash(python3 scripts/wenyi_lit.py *)
 ---
 
-# 文易文献库 · Wenyi literature
+# 文易文献库 · FintextAI Literature
 
 Run from this skill directory. Use Python 3 with no package installation.
 

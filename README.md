@@ -1,8 +1,8 @@
-# 文易 Wenyi Skills
+# 文易 FintextAI Skills
 
 让 **Codex** 和 **WorkBuddy** 直接检索中英文经管文献、核验参考文献，并调用文易实证数据库。文献库免费开放，也可在网页直接使用：[文易文献库](https://www.fintextai.com/literature) · [参考文献核验](https://www.fintextai.com/literature/verify) · [实证数据库](https://www.fintextai.com/database)。
 
-Agent skills from [Wenyi (FintextAI)](https://www.fintextai.com) for economics, finance, and management research. Search Chinese and English papers, verify references, trace citations, and sync empirical datasets directly in Codex and WorkBuddy.
+Agent skills from [FintextAI](https://www.fintextai.com) for economics, finance, and management research. Search Chinese and English papers, verify references, trace citations, and sync empirical datasets directly in Codex and WorkBuddy.
 
 ## 安装 · Install
 
