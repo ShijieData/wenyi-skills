@@ -1,18 +1,17 @@
 # 文易 Wenyi Skills
 
-让 **Codex / WorkBuddy / CodeBuddy / Claude Code / Cursor** 直接检索中英文经管文献、核验参考文献，并调用文易实证数据库。文献库免费开放，也可在网页直接使用：[文易文献库](https://www.fintextai.com/literature) · [参考文献核验](https://www.fintextai.com/literature/verify) · [实证数据库](https://www.fintextai.com/database)。
+让 **Codex** 和 **WorkBuddy** 直接检索中英文经管文献、核验参考文献，并调用文易实证数据库。文献库免费开放，也可在网页直接使用：[文易文献库](https://www.fintextai.com/literature) · [参考文献核验](https://www.fintextai.com/literature/verify) · [实证数据库](https://www.fintextai.com/database)。
 
-Agent skills from [Wenyi (FintextAI)](https://www.fintextai.com) for economics, finance, and management research. Search Chinese and English papers, verify references, trace citations, and sync empirical datasets directly from your AI coding assistant.
+Agent skills from [Wenyi (FintextAI)](https://www.fintextai.com) for economics, finance, and management research. Search Chinese and English papers, verify references, trace citations, and sync empirical datasets directly in Codex and WorkBuddy.
 
 ## 安装 · Install
 
-| 客户端 / 平台 | 命令 |
+| 客户端 | 安装方式 |
 | --- | --- |
-| [skills.sh](https://skills.sh) | `npx skills add ShijieData/wenyi-skills` |
-| WorkBuddy / [SkillHub](https://skillhub.tencent.com) | `skillhub install wenyi-literature && skillhub install wenyi-data` |
-| [ClawHub](https://clawhub.ai) | `clawhub install wenyi-literature && clawhub install wenyi-data` |
-| Claude Code | `claude plugin marketplace add ShijieData/wenyi-skills && claude plugin install wenyi@shijiedata` |
-| Codex Remote MCP | `codex mcp add wenyi --url https://mcp.fintextai.com/mcp && codex mcp login wenyi` |
+| **Codex**（Skill） | `npx skills add ShijieData/wenyi-skills` |
+| **Codex**（Remote MCP） | `codex mcp add wenyi --url https://mcp.fintextai.com/mcp && codex mcp login wenyi` |
+| **WorkBuddy**（SkillHub） | `skillhub install wenyi-literature && skillhub install wenyi-data`（也可在技能市场搜索 `wenyi-literature` / `wenyi-data`） |
+| **WorkBuddy**（ClawHub） | `clawhub install wenyi-literature && clawhub install wenyi-data` |
 
 需要 Python 3.10+，无需额外装包。
 
@@ -52,7 +51,7 @@ python3 skills/wenyi-data/scripts/wenyi_data.py sync <DATASET_ID>
 可以。官方 DOI 与 GB/T 7714、BibTeX 题录原样保留；核验结果会标出字段冲突和撤稿风险，方便投稿前人工复核。
 
 **开源 Skill 和文易桌面端、文易 CLI 有什么区别？**  
-Skill 适合已经习惯在 Codex / WorkBuddy / Claude Code / Cursor 里工作的用户，用来快速查文献、核对引文和同步实证数据。如果要连本机 Stata / R / Python 跑回归、往 Word 里直接插引文或同步 Zotero，可以去 [下载页](https://www.fintextai.com/download) 用文易桌面端或文易 CLI。
+Skill 适合已经习惯在 Codex 或 WorkBuddy 里工作的用户，用来快速查文献、核对引文和同步实证数据。如果要连本机 Stata / R / Python 跑回归、往 Word 里直接插引文或同步 Zotero，可以去 [下载页](https://www.fintextai.com/download) 用文易桌面端或文易 CLI。
 
 ---
 
