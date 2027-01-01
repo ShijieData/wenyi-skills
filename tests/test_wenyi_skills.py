@@ -36,10 +36,15 @@ class Server(BaseHTTPRequestHandler):
         self.server.calls.append((self.command, self.path, self.headers.get("Authorization"), body))
         status, result = self.server.replies.pop(0)
         self.send_response(status)
+        if status == 302:
+            self.send_header("Location", "/forbidden")
+        if self.command == "OPTIONS" and status == 204:
+            self.send_header("Allow", "POST, OPTIONS")
         self.end_headers()
         self.wfile.write(result if isinstance(result, bytes) else json.dumps(result).encode())
 
     do_POST = do_GET
+    do_OPTIONS = do_GET
 
 
 GRANT = {"accessToken": "test-session", "tokenKind": "SKILL_OAUTH", "expiresAt": "2030-01-01"}
@@ -262,3 +267,129 @@ class SkillTests(unittest.TestCase):
                 self.assertNotIn(word, source, f"{file} contains {word}")
             if file.suffix == ".json":
                 json.loads(source)
+
+    def test_doctor_is_read_only_and_distinguishes_protocol_and_session(self):
+        self.server.replies = [(404, {"message": "路由不存在"})]
+        self.assertEqual(1, self.call(lit, "doctor", interactive=True))
+        report = json.loads(self.out.getvalue())
+        self.assertEqual("protocol_unavailable", report["status"])
+        self.assertEqual("not_logged_in", report["session"]["status"])
+        self.assertEqual(404, report["protocol"]["httpStatus"])
+        self.assertFalse(self.auth.exists())
+        self.assertEqual([("OPTIONS", "/api/auth/device/code", None, None)], self.server.calls)
+        self.server.replies = [(204, b"")]
+        self.assertEqual(1, self.call(data, "doctor", interactive=True))
+        self.assertEqual("not_logged_in", json.loads(self.out.getvalue())["status"])
+        auth.save(GRANT)
+        original = self.auth.read_bytes()
+        for response, status in [
+            ((401, {"code": 40102}), "session_expired_or_revoked"),
+            ((200, {"code": 40101}), "session_expired_or_revoked"),
+            ((200, {"code": 200, "data": {"id": "1", "username": "private-name"}}), "ok"),
+            ((200, b"<html>login</html>"), "protocol_unavailable"),
+        ]:
+            self.server.replies = [(204, b""), response]
+            self.assertEqual(int(status != "ok"), self.call(lit, "doctor", interactive=True))
+            self.assertEqual(status, json.loads(self.out.getvalue())["status"])
+            self.assertNotIn("private-name", self.out.getvalue())
+            self.assertEqual(original, self.auth.read_bytes())
+            self.assertEqual([("OPTIONS", "/api/auth/device/code", None, None),
+                              ("GET", "/api/user/info", "Bearer test-session", None)], self.server.calls[-2:])
+
+    def test_network_and_messages_are_safe(self):
+        auth.save(GRANT)
+        with patch.object(auth.HTTP, "open", side_effect=OSError("private-code")):
+            self.assertEqual(1, self.call(lit, "doctor"))
+            self.assertEqual("network_error", json.loads(self.out.getvalue())["status"])
+            self.assertEqual(1, self.call(lit, "search", "ESG"))
+            self.assertIn("HTTPS", self.err.getvalue())
+            self.assertIn("doctor", self.err.getvalue())
+        for status in (400, 404, 429):
+            self.server.replies = [(status, {"code": status, "message": "具体原因"})]
+            self.assertEqual(1, self.call(lit, "search", "ESG"))
+            self.assertIn("具体原因", self.err.getvalue())
+        for msg in ("invalid test-session", "Authorization: Bearer private-code", "https://example.org/?code=private-code"):
+            self.server.replies = [(400, {"message": msg, "code": "private-code"})]
+            self.assertEqual(1, self.call(lit, "search", "ESG"))
+        self.server.replies = [(302, {})]
+        self.assertEqual(1, self.call(lit, "search", "ESG"))
+        self.assertEqual("/api/literature/v2/search", self.server.calls[-1][1])
+        with self.assertRaises(RuntimeError):
+            auth.save(dict(GRANT, tokenKind="WRONG"))
+
+    def test_search_filters_compact_and_browse(self):
+        auth.save(GRANT)
+        self.server.replies = [(200, {"items": [{"id": 0, "retracted": False, "doi": None, "tags": []}],
+                                      "empty": {"x": ""}, "hasMore": False})]
+        self.assertEqual(0, self.call(lit, "search", "", "--year-from", "2019", "--year-to", "2025",
+                                      "--venue", "A", "--venue", "B", "--core-tag", "CSSCI", "--core-tag", "AMI",
+                                      "--author", "Smith", "--no-exclude-retracted", "--preset", "FIN_TOP3",
+                                      "--sort", "year", "--compact"))
+        self.assertEqual({"query": "", "scope": "auto", "limit": 10, "sort": "year", "preset": "FIN_TOP3",
+                          "filters": {"yearFrom": 2019, "yearTo": 2025, "venues": ["A", "B"],
+                                      "coreTags": ["CSSCI", "AMI"], "author": "Smith", "excludeRetracted": False}},
+                         self.server.calls[-1][3])
+        self.assertEqual('{"items":[{"id":0,"retracted":false}],"hasMore":false}\n', self.out.getvalue())
+        self.server.replies = [(200, {})]
+        self.assertEqual(0, self.call(lit, "--compact", "search", "ESG", "--exclude-retracted"))
+        self.assertEqual({"excludeRetracted": True}, self.server.calls[-1][3]["filters"])
+        self.assertEqual(1, self.call(lit, "search", "", "--preset", "ALL"))
+        self.assertEqual(1, self.call(lit, "search", "ESG", "--year-from", "2024", "--year-to", "2018"))
+        with self.assertRaises(SystemExit):
+            self.call(lit, "search", "ESG", "--preset", "TYPO")
+        self.assertIn("ACCT_TOP3", self.err.getvalue())
+        self.assertIn("UTD24", self.err.getvalue())
+        self.assertIn("FT50", self.err.getvalue())
+        self.assertIn("PHBS50", self.err.getvalue())
+        self.server.replies = [(200, {}), (200, {}), (200, {})]
+        for preset in ("UTD24", "FT50", "PHBS50"):
+            self.assertEqual(0, self.call(lit, "search", "", "--preset", preset, "--compact"))
+            self.assertEqual(preset, self.server.calls[-1][3]["preset"])
+        self.assertEqual(5, len(self.server.calls))
+
+    def test_verify_batch_file_and_stdin(self):
+        auth.save(GRANT)
+        rows = [{"title": f"Paper {i}", "authors": "A", "year": 2022} for i in range(20)]
+        file = self.home / "refs.json"
+        file.write_text(json.dumps(rows), encoding="utf-8")
+        self.server.replies = [(200, {}), (200, {}), (200, {})]
+        self.assertEqual(0, self.call(lit, "verify", "--file", str(file), "--compact"))
+        self.assertEqual({"references": [dict(row, index=i) for i, row in enumerate(rows)],
+                          "includeCandidates": True}, self.server.calls[-1][3])
+        with patch.object(sys, "stdin", io.StringIO('{"workId":"wy_en_1"}\n{"doi":"10.1234/example"}\n')):
+            self.assertEqual(0, self.call(lit, "verify", "--stdin"))
+        self.assertEqual([{"index": 0, "workId": "wy_en_1"}, {"index": 1, "doi": "10.1234/example"}],
+                         self.server.calls[-1][3]["references"])
+        self.assertEqual(0, self.call(lit, "verify", "--title", "标题", "--authors", "作者", "--venue", "期刊",
+                                      "--year", "2023"))
+        self.assertEqual([{"index": 0, "title": "标题", "authors": "作者", "venue": "期刊", "year": 2023}],
+                         self.server.calls[-1][3]["references"])
+        for bad in ("", "[]", "{}", "[true]", '[{"doi":" "}]', '{"title":"ok"}\nbad',
+                    '[{"title":"ok","year":true}]', json.dumps(rows + rows[:1])):
+            file.write_text(bad, encoding="utf-8")
+            self.assertEqual(1, self.call(lit, "verify", "--file", str(file)), bad)
+        self.assertEqual(1, self.call(lit, "verify", "--file", str(file), "--title", "title"))
+        self.assertEqual(3, len(self.server.calls))
+
+    def test_doctor_rejects_invalid_local_credentials_before_sending(self):
+        auth.save(GRANT)
+        for grant in (dict(GRANT, tokenKind="OTHER"), dict(GRANT, accessToken="bad\nheader")):
+            self.auth.write_text(json.dumps(grant), encoding="utf-8")
+            self.server.replies = [(204, b"")]
+            self.assertEqual(1, self.call(lit, "doctor"))
+            self.assertEqual("session_error", json.loads(self.out.getvalue())["session"]["status"])
+            self.assertEqual("OPTIONS", self.server.calls[-1][0])
+
+    def test_doctor_preserves_both_findings_without_suggesting_another_probe(self):
+        auth.save(GRANT)
+        self.server.replies = [(404, {"message": "资源不存在"}), (200, {"id": "A"})]
+        self.assertEqual(1, self.call(lit, "doctor"))
+        report = json.loads(self.out.getvalue())
+        self.assertEqual("ok", report["session"]["status"])
+        self.assertIn("资源不存在", report["protocol"]["message"])
+        self.assertNotIn("doctor", report["protocol"]["message"])
+        self.server.replies = [(200, {"code": 500, "message": "暂时不可用"}), (401, {})]
+        self.assertEqual(1, self.call(lit, "doctor"))
+        report = json.loads(self.out.getvalue())
+        self.assertEqual("service_error", report["protocol"]["status"])
+        self.assertEqual("session_expired_or_revoked", report["session"]["status"])
