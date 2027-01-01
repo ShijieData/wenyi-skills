@@ -1,11 +1,16 @@
 import base64
 import contextlib
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 import hashlib
+from http.client import IncompleteRead, RemoteDisconnected
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -15,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 ROOT = Path(__file__).resolve().parents[1]
 LIT = ROOT / "skills/wenyi-literature/scripts"
@@ -34,12 +39,19 @@ class Server(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(n)) if n else None
         self.server.calls.append((self.command, self.path, self.headers.get("Authorization"), body))
-        status, result = self.server.replies.pop(0)
+        reply = self.server.replies.pop(0)
+        if len(reply) == 3:
+            status, result, extra_headers = reply
+        else:
+            status, result = reply
+            extra_headers = {}
         self.send_response(status)
         if status == 302:
             self.send_header("Location", "/forbidden")
         if self.command == "OPTIONS" and status == 204:
             self.send_header("Allow", "POST, OPTIONS")
+        for key, value in extra_headers.items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(result if isinstance(result, bytes) else json.dumps(result).encode())
 
@@ -393,3 +405,201 @@ class SkillTests(unittest.TestCase):
         report = json.loads(self.out.getvalue())
         self.assertEqual("service_error", report["protocol"]["status"])
         self.assertEqual("session_expired_or_revoked", report["session"]["status"])
+
+    def test_device_retries_transient_network_errors_and_succeeds(self):
+        for exc, kind in [
+            (URLError(TimeoutError("timed out private-code")), "timeout"),
+            (ConnectionResetError("reset private-code"), "connection_reset"),
+            (RemoteDisconnected("closed private-code"), "remote_disconnected"),
+            (IncompleteRead(b"partial"), "incomplete_read"),
+            (URLError(socket.gaierror(socket.EAI_AGAIN, "temporary")), "dns_temporary"),
+        ]:
+            self.auth.unlink(missing_ok=True)
+            self.server.calls = []
+            self.server.replies = [(200, dict(self.device[1], interval=5, expiresIn=600)), SUCCESS]
+            real_open = auth.HTTP.open
+            timeouts = []
+            state = {"failed": False}
+
+            def flaky_open(req, timeout=None):
+                timeouts.append((req.full_url, timeout))
+                if req.full_url.endswith("/api/auth/device/token") and not state["failed"]:
+                    state["failed"] = True
+                    raise exc
+                return real_open(req, timeout=timeout)
+
+            with patch.object(auth.HTTP, "open", side_effect=flaky_open), \
+                    patch.object(auth, "device_jitter", return_value=0.0), \
+                    patch.object(auth.time, "sleep") as sleep:
+                self.assertEqual(0, self.call(data, "login", "--device"), self.err.getvalue())
+            self.assertEqual({"signedIn": True}, json.loads(self.out.getvalue()))
+            self.assertEqual([5, 10.0], [c.args[0] for c in sleep.call_args_list])
+            self.assertIn("stage=device_token_poll", self.err.getvalue())
+            self.assertIn(f"error={kind}", self.err.getvalue())
+            self.assertIn("req_id=wy-", self.err.getvalue())
+            token_timeouts = [t for url, t in timeouts if url.endswith("/api/auth/device/token")]
+            self.assertEqual([auth.DEVICE_TOKEN_TIMEOUT, auth.DEVICE_TOKEN_TIMEOUT], token_timeouts)
+            self.assertEqual("test-session", auth.credentials())
+
+    def test_device_response_lost_then_expired_reports_reauth_without_clobbering_session(self):
+        auth.save(dict(GRANT, accessToken="existing-session"))
+        self.server.replies = [(200, dict(self.device[1], interval=5, expiresIn=600)),
+                               (400, {"errorCode": "expired_token"})]
+        real_open = auth.HTTP.open
+        state = {"failed": False}
+
+        def drop_once(req, timeout=None):
+            if req.full_url.endswith("/api/auth/device/token") and not state["failed"]:
+                state["failed"] = True
+                raise IncompleteRead(b"{")
+            return real_open(req, timeout=timeout)
+
+        with patch.object(auth.HTTP, "open", side_effect=drop_once), \
+                patch.object(auth, "device_jitter", return_value=0.0), \
+                patch.object(auth.time, "sleep"):
+            self.assertEqual(1, self.call(lit, "login", "--device"))
+        err = self.err.getvalue()
+        self.assertIn("连接中断", err)
+        self.assertIn("重新运行 login --device", err)
+        self.assertIn("error=expired_token", err)
+        self.assertIn("prior=incomplete_read@wy-", err)
+        # Only one /device/code call (no automatic re-request) and existing session stays intact.
+        self.assertEqual(1, sum(1 for c in self.server.calls if c[1] == "/api/auth/device/code"))
+        self.assertEqual("existing-session", auth.credentials())
+
+    def test_device_transient_cleared_after_pending_then_normal_expired(self):
+        self.server.replies = [(200, dict(self.device[1], interval=5, expiresIn=600)),
+                               (400, {"errorCode": "authorization_pending"}),
+                               (400, {"errorCode": "expired_token"})]
+        real_open = auth.HTTP.open
+        state = {"failed": False}
+
+        def timeout_first_poll(req, timeout=None):
+            if req.full_url.endswith("/api/auth/device/token") and not state["failed"]:
+                state["failed"] = True
+                raise TimeoutError("timed out")
+            return real_open(req, timeout=timeout)
+
+        with patch.object(auth.HTTP, "open", side_effect=timeout_first_poll), \
+                patch.object(auth, "device_jitter", return_value=0.0), \
+                patch.object(auth.time, "sleep"):
+            self.assertEqual(1, self.call(data, "login", "--device"))
+        self.assertIn("Device authorization: expired_token", self.err.getvalue())
+        self.assertNotIn("无法确认登录是否完成", self.err.getvalue())
+
+    def test_device_retries_502_429_and_retry_after_and_caps_consecutive_failures(self):
+        future = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=55), usegmt=True)
+        self.server.replies = [
+            (200, dict(self.device[1], interval=5, expiresIn=600)),
+            (502, b"<html>bad gateway</html>"),
+            (429, {}, {"Retry-After": "25"}),
+            (503, {}, {"Retry-After": future}),
+            SUCCESS,
+        ]
+        with patch.object(auth, "device_jitter", return_value=0.0), patch.object(auth.time, "sleep") as sleep:
+            self.assertEqual(0, self.call(data, "login", "--device"), self.err.getvalue())
+        sleeps = [c.args[0] for c in sleep.call_args_list]
+        self.assertEqual([5, 10.0, 25.0], sleeps[:3])
+        self.assertGreater(sleeps[3], 45.0)
+
+        # Exceeding DEVICE_MAX_TRANSIENT_RETRIES (3 retries => 4 consecutive failures) stops with backoff 10, 20, 40.
+        self.auth.unlink(missing_ok=True)
+        self.server.calls = []
+        self.server.replies = [(200, dict(self.device[1], interval=5, expiresIn=600))]
+        real_open = auth.HTTP.open
+
+        def always_timeout(req, timeout=None):
+            if req.full_url.endswith("/api/auth/device/token"):
+                raise TimeoutError("timed out private-code")
+            return real_open(req, timeout=timeout)
+
+        with patch.object(auth.HTTP, "open", side_effect=always_timeout), \
+                patch.object(auth, "device_jitter", return_value=0.0), \
+                patch.object(auth.time, "sleep") as sleep:
+            self.assertEqual(1, self.call(data, "login", "--device"))
+        self.assertEqual([5, 10.0, 20.0, 40.0], [c.args[0] for c in sleep.call_args_list])
+        self.assertIn("attempt=4", self.err.getvalue())
+        self.assertIn("error=timeout", self.err.getvalue())
+
+    def test_device_stops_immediately_on_non_retryable_errors(self):
+        for exc, expected in [
+            (URLError(ssl.SSLCertVerificationError(1, "cert verify failed")), "tls_error"),
+            (URLError(OSError("Tunnel connection failed: 407 Proxy Authentication Required")), "proxy_auth_required"),
+        ]:
+            self.server.calls = []
+            self.server.replies = [(200, dict(self.device[1], interval=5, expiresIn=600))]
+            real_open = auth.HTTP.open
+            polls = 0
+
+            def fail_immediately(req, timeout=None):
+                nonlocal polls
+                if req.full_url.endswith("/api/auth/device/token"):
+                    polls += 1
+                    raise exc
+                return real_open(req, timeout=timeout)
+
+            with patch.object(auth.HTTP, "open", side_effect=fail_immediately), patch.object(auth.time, "sleep"):
+                self.assertEqual(1, self.call(lit, "login", "--device"))
+            self.assertEqual(1, polls)
+            self.assertIn(f"error={expected}", self.err.getvalue())
+
+        # HTTP 407 response and explicit OAuth errors must stop immediately without retrying.
+        for reply in [(407, {}), (400, {"error": "invalid_client"}), (429, {"errorCode": "access_denied"})]:
+            self.server.calls = []
+            self.server.replies = [(200, dict(self.device[1], interval=5, expiresIn=600)), reply]
+            with patch.object(auth.time, "sleep"):
+                self.assertEqual(1, self.call(lit, "login", "--device"))
+            self.assertEqual(1, sum(1 for c in self.server.calls if c[1] == "/api/auth/device/token"))
+
+    def test_device_slow_down_combined_with_network_backoff_recovers_with_slowed_interval(self):
+        self.server.replies = [
+            (200, dict(self.device[1], interval=5, expiresIn=600)),
+            (400, {"errorCode": "slow_down"}),
+            (400, {"errorCode": "authorization_pending"}),
+            SUCCESS,
+        ]
+        real_open = auth.HTTP.open
+        state = {"poll": 0, "dropped": False}
+
+        def drop_after_slow_down(req, timeout=None):
+            if req.full_url.endswith("/api/auth/device/token"):
+                state["poll"] += 1
+                if state["poll"] == 2 and not state["dropped"]:
+                    state["dropped"] = True
+                    raise TimeoutError("timed out")
+            return real_open(req, timeout=timeout)
+
+        with patch.object(auth.HTTP, "open", side_effect=drop_after_slow_down), \
+                patch.object(auth, "device_jitter", return_value=0.0), \
+                patch.object(auth.time, "sleep") as sleep:
+            self.assertEqual(0, self.call(data, "login", "--device"), self.err.getvalue())
+        # 5 (initial) -> slow_down (+5 => 10) -> 10 (poll 2 timeout, backoff=20) -> 20 (poll 3 pending, reset to 10) -> 10 (success)
+        self.assertEqual([5, 10, 20.0, 10], [c.args[0] for c in sleep.call_args_list])
+
+    def test_device_does_not_retry_past_deadline(self):
+        self.server.replies = [(200, dict(self.device[1], interval=5, expiresIn=12))]
+        real_open = auth.HTTP.open
+        polls = 0
+        clock = {"now": 100.0}
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(seconds):
+            clock["now"] += seconds
+
+        def timeout_poll(req, timeout=None):
+            nonlocal polls
+            if req.full_url.endswith("/api/auth/device/token"):
+                polls += 1
+                raise TimeoutError("timed out")
+            return real_open(req, timeout=timeout)
+
+        with patch.object(auth.HTTP, "open", side_effect=timeout_poll), \
+                patch.object(auth, "device_jitter", return_value=0.0), \
+                patch.object(auth.time, "monotonic", side_effect=fake_monotonic), \
+                patch.object(auth.time, "sleep", side_effect=fake_sleep):
+            self.assertEqual(1, self.call(data, "login", "--device"))
+        # At t=105 poll 1 fails; retry wait=10 would reach 115 >= deadline(112), so no second poll.
+        self.assertEqual(1, polls)
+        self.assertIn("reason=deadline_exceeded", self.err.getvalue())

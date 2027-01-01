@@ -1,24 +1,36 @@
 """Shared Wenyi Skill session. Bundled in both standalone skills."""
 import base64
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
+import ssl
 import sys
 import tempfile
 import time
 import webbrowser
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 SITE = "https://www.fintextai.com"
 AUTH = Path.home() / ".wenyi" / "skill-auth.json"
 REAUTH = {40101: "TOKEN_EXPIRED", 40102: "TOKEN_REVOKED", 40103: "TOKEN_INVALID"}
+DEVICE_TOKEN_TIMEOUT = 10
+DEVICE_MAX_TRANSIENT_RETRIES = 3
+RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+TRANSIENT_ERRNOS = frozenset(
+    code for name in ("ETIMEDOUT", "ECONNRESET", "ECONNABORTED", "EPIPE", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "EAGAIN")
+    if (code := getattr(errno, name, None)) is not None
+)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -30,11 +42,101 @@ HTTP = build_opener(NoRedirect())
 
 
 NETWORK_HINT = "无法连接文易，请检查代理、HTTPS 连通性和 TLS 证书，再运行 doctor。"
+TLS_HINT = "无法连接文易：HTTPS/TLS 证书校验失败，请检查代理或系统证书，再运行 doctor。"
+PROXY_AUTH_HINT = "无法连接文易：代理认证失败 (HTTP 407)，请检查代理凭据后重试，再运行 doctor。"
 PROTOCOL_HINT = "Skill 授权接口可能尚未上线或版本不兼容，请检查服务端支持情况。"
 
 
+def make_request_id():
+    return "wy-" + secrets.token_hex(6)
+
+
+def safe_request_id(value, fallback):
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if re.fullmatch(r"[A-Za-z0-9._-]{4,64}", cleaned):
+            return cleaned
+    return fallback
+
+
+def parse_retry_after(value):
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"[0-9]{1,8}", raw):
+        return float(int(raw))
+    try:
+        target = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    return max(0.0, (target - datetime.now(timezone.utc)).total_seconds())
+
+
+def iter_exception_chain(exc):
+    seen = set()
+    queue = [exc]
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        yield cur
+        if isinstance(cur, URLError) and isinstance(cur.reason, BaseException):
+            queue.append(cur.reason)
+        if isinstance(cur, BaseException):
+            if cur.__cause__ is not None:
+                queue.append(cur.__cause__)
+            if cur.__context__ is not None:
+                queue.append(cur.__context__)
+
+
+def classify_network_error(exc):
+    chain = list(iter_exception_chain(exc))
+    for cur in chain:
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return "tls_error", False, TLS_HINT
+    for cur in chain:
+        if isinstance(cur, (TimeoutError, socket.timeout)):
+            return "timeout", True, NETWORK_HINT
+        if isinstance(cur, ssl.SSLError):
+            if "timed out" in str(cur).lower():
+                return "timeout", True, NETWORK_HINT
+            return "tls_error", False, TLS_HINT
+    for cur in chain:
+        text = str(cur)
+        if re.search(r"(?i)\b407\b|proxy authentication required", text):
+            return "proxy_auth_required", False, PROXY_AUTH_HINT
+        if re.search(r"(?i)tunnel connection failed:\s*(408|429|500|502|503|504)\b", text):
+            return "proxy_transient", True, NETWORK_HINT
+    for cur in chain:
+        if isinstance(cur, RemoteDisconnected):
+            return "remote_disconnected", True, NETWORK_HINT
+        if isinstance(cur, IncompleteRead):
+            return "incomplete_read", True, NETWORK_HINT
+        if isinstance(cur, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ConnectionRefusedError)):
+            return "connection_reset", True, NETWORK_HINT
+        if isinstance(cur, socket.gaierror):
+            if getattr(socket, "EAI_AGAIN", None) is not None and cur.errno == socket.EAI_AGAIN:
+                return "dns_temporary", True, NETWORK_HINT
+            return "dns_error", False, NETWORK_HINT
+        if isinstance(cur, OSError) and cur.errno in TRANSIENT_ERRNOS:
+            return "connection_reset", True, NETWORK_HINT
+        if isinstance(cur, HTTPException):
+            return "http_transport", True, NETWORK_HINT
+    return "network_error", False, NETWORK_HINT
+
+
 class NetworkError(RuntimeError):
-    pass
+    def __init__(self, message=NETWORK_HINT, *, kind="network_error", retryable=False, request_id=None, http_status=None):
+        super().__init__(message)
+        self.kind = kind
+        self.retryable = retryable
+        self.request_id = request_id
+        self.http_status = http_status
 
 
 def safe_message(value, private):
@@ -47,8 +149,10 @@ def safe_message(value, private):
 
 
 class ApiError(RuntimeError):
-    def __init__(self, status, response, private=()):
+    def __init__(self, status, response, private=(), *, retry_after=None, request_id=None):
         self.http_status = status
+        self.retry_after = retry_after
+        self.request_id = request_id
         code = response.get("code")
         code = int(code) if re.fullmatch(r"[0-9]{1,6}", str(code)) else None
         self.status = code if status == 200 and code is not None and 400 <= code <= 599 else status
@@ -73,8 +177,9 @@ class ApiError(RuntimeError):
         super().__init__(message)
 
 
-def api(path, body=None, token=None, *, method=None):
-    headers = {"Accept": "application/json"}
+def api(path, body=None, token=None, *, method=None, timeout=None, request_id=None):
+    req_id = safe_request_id(request_id, make_request_id())
+    headers = {"Accept": "application/json", "X-Request-Id": req_id}
     if token:
         headers["Authorization"] = "Bearer " + token
     payload = None
@@ -85,33 +190,40 @@ def api(path, body=None, token=None, *, method=None):
     if path.startswith("auth/") and body:
         private.extend(v for k, v in body.items() if k != "clientType" and isinstance(v, str))
     req = Request(SITE + "/api/" + path, data=payload, headers=headers, method=method)
+    effective_timeout = (10 if method == "OPTIONS" else 30) if timeout is None else timeout
     try:
         try:
-            response = HTTP.open(req, timeout=10 if method == "OPTIONS" else 30)
+            response = HTTP.open(req, timeout=effective_timeout)
         except HTTPError as exc:
             response = exc
         with response as r:
             status = r.status
             allow = r.headers.get("Allow", "")
+            retry_after = parse_retry_after(r.headers.get("Retry-After"))
+            req_id = safe_request_id(r.headers.get("X-Request-Id"), req_id)
             try:
                 result = json.loads(r.read() or b"{}")
             except ValueError:
                 if 200 <= status < 300:
-                    raise ApiError(status, {"message": "未收到 JSON，检查服务地址或代理并运行 doctor。"}) from None
+                    raise ApiError(status, {"message": "未收到 JSON，检查服务地址或代理并运行 doctor。"},
+                                   request_id=req_id) from None
                 result = {}
     except (HTTPException, OSError) as exc:
-        raise NetworkError(NETWORK_HINT) from exc
+        kind, retryable, hint = classify_network_error(exc)
+        raise NetworkError(hint, kind=kind, retryable=retryable, request_id=req_id) from exc
     if status == 407:
-        raise NetworkError(NETWORK_HINT)
+        raise NetworkError(PROXY_AUTH_HINT, kind="proxy_auth_required", retryable=False,
+                           request_id=req_id, http_status=407)
     if not 200 <= status < 300:
-        raise ApiError(status, result if isinstance(result, dict) else {}, private)
+        raise ApiError(status, result if isinstance(result, dict) else {}, private,
+                       retry_after=retry_after, request_id=req_id)
     if isinstance(result, dict) and "code" in result:
         if result["code"] not in (0, 200):
-            raise ApiError(status, result, private)
+            raise ApiError(status, result, private, retry_after=retry_after, request_id=req_id)
         result = result.get("data")
     if method == "OPTIONS":
         if allow and "POST" not in {verb.strip().upper() for verb in allow.split(",")}:
-            raise ApiError(status, {"message": PROTOCOL_HINT})
+            raise ApiError(status, {"message": PROTOCOL_HINT}, request_id=req_id)
         return status
     return result
 
@@ -164,8 +276,28 @@ def save(grant):
     return token
 
 
+def device_jitter():
+    return secrets.randbelow(1000) / 1000.0
+
+
+def device_retry_wait(base_delay, transient_failures, retry_after=None):
+    backoff = base_delay * (2 ** transient_failures)
+    return max(float(base_delay), float(backoff), retry_after or 0.0) + device_jitter()
+
+
+def is_retryable_device_api_error(err):
+    return err.http_status in RETRYABLE_HTTP_STATUSES and not err.reason
+
+
 def device_login():
-    info = api("auth/device/code", {"clientType": "skill"})
+    code_req_id = make_request_id()
+    try:
+        info = api("auth/device/code", {"clientType": "skill"}, request_id=code_req_id)
+    except NetworkError as e:
+        raise NetworkError(
+            f"{e} [stage=device_code error={e.kind} req_id={e.request_id}]",
+            kind=e.kind, retryable=e.retryable, request_id=e.request_id, http_status=e.http_status
+        ) from None
     if not isinstance(info, dict) or not all(info.get(key) for key in ("expiresIn", "verificationUri", "deviceCode", "userCode")):
         raise RuntimeError(PROTOCOL_HINT + " 请运行 doctor。")
     delay = max(1, int(info.get("interval", 5)))
@@ -174,17 +306,80 @@ def device_login():
         raise RuntimeError("Unexpected verification site")
     print(f'请打开 / Open {info["verificationUri"]}\n授权码 / User code: {info["userCode"]}',
           file=sys.stderr, flush=True)
-    while time.monotonic() + delay < deadline:
-        time.sleep(delay)
+    wait = delay
+    attempt = 0
+    transient_failures = 0
+    uncertain_exchange = None
+    while time.monotonic() + wait < deadline:
+        time.sleep(wait)
         if time.monotonic() >= deadline:
             break
+        attempt += 1
+        req_id = make_request_id()
         try:
-            return api("auth/device/token", {"deviceCode": info["deviceCode"]})
+            return api("auth/device/token", {"deviceCode": info["deviceCode"]},
+                       timeout=DEVICE_TOKEN_TIMEOUT, request_id=req_id)
+        except NetworkError as e:
+            if not e.retryable:
+                raise NetworkError(
+                    f"{e} [stage=device_token_poll attempt={attempt} error={e.kind} req_id={e.request_id}]",
+                    kind=e.kind, retryable=False, request_id=e.request_id, http_status=e.http_status
+                ) from None
+            transient_failures += 1
+            uncertain_exchange = f"{e.kind}@{e.request_id}"
+            if transient_failures > DEVICE_MAX_TRANSIENT_RETRIES:
+                raise NetworkError(
+                    f"{e} [stage=device_token_poll attempt={attempt} error={e.kind} req_id={e.request_id}]",
+                    kind=e.kind, retryable=True, request_id=e.request_id, http_status=e.http_status
+                ) from None
+            wait = device_retry_wait(delay, transient_failures)
+            if time.monotonic() + wait >= deadline:
+                raise NetworkError(
+                    f"{e} [stage=device_token_poll attempt={attempt} error={e.kind} req_id={e.request_id} reason=deadline_exceeded]",
+                    kind=e.kind, retryable=True, request_id=e.request_id, http_status=e.http_status
+                ) from None
+            print(f"连接文易暂时中断，将在 {wait:.0f}s 后重试 ({transient_failures}/{DEVICE_MAX_TRANSIENT_RETRIES}) "
+                  f"[stage=device_token_poll attempt={attempt} error={e.kind} req_id={e.request_id}]",
+                  file=sys.stderr, flush=True)
         except ApiError as e:
             if e.reason == "slow_down":
+                transient_failures = 0
+                uncertain_exchange = None
                 delay += 5
-            elif e.reason != "authorization_pending":
+                wait = delay
+            elif e.reason == "authorization_pending":
+                transient_failures = 0
+                uncertain_exchange = None
+                wait = delay
+            elif e.reason == "expired_token" and uncertain_exchange:
+                raise RuntimeError(
+                    "授权结果返回时连接中断，本次授权码已失效，无法确认登录是否完成。"
+                    "请重新运行 login --device，或在本机使用 login 通过浏览器登录。"
+                    f" [stage=device_token_poll attempt={attempt} error=expired_token req_id={e.request_id} prior={uncertain_exchange}]"
+                ) from None
+            elif is_retryable_device_api_error(e):
+                transient_failures += 1
+                uncertain_exchange = f"http_{e.http_status}@{e.request_id}"
+                if transient_failures > DEVICE_MAX_TRANSIENT_RETRIES:
+                    raise RuntimeError(
+                        f"{e} [stage=device_token_poll attempt={attempt} http={e.http_status} req_id={e.request_id}]"
+                    ) from None
+                wait = device_retry_wait(delay, transient_failures, e.retry_after)
+                if time.monotonic() + wait >= deadline:
+                    raise RuntimeError(
+                        f"{e} [stage=device_token_poll attempt={attempt} http={e.http_status} req_id={e.request_id} reason=deadline_exceeded]"
+                    ) from None
+                print(f"服务暂时不可用 (HTTP {e.http_status})，将在 {wait:.0f}s 后重试 "
+                      f"({transient_failures}/{DEVICE_MAX_TRANSIENT_RETRIES}) "
+                      f"[stage=device_token_poll attempt={attempt} http={e.http_status} req_id={e.request_id}]",
+                      file=sys.stderr, flush=True)
+            else:
                 raise
+    if uncertain_exchange:
+        raise NetworkError(
+            f"{NETWORK_HINT} [stage=device_token_poll attempt={attempt} prior={uncertain_exchange} reason=deadline_exceeded]",
+            kind="timeout", retryable=True
+        )
     raise RuntimeError("expired_token. Run login --device again.")
 
 
